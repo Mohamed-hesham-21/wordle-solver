@@ -2,12 +2,20 @@
 
 import math
 
-from wordle_solver.engine import compute_feedback, filter_candidates
+from wordle_solver.engine import compute_feedback, compute_feedback_code, filter_candidates
 from wordle_solver.models import GuessFeedback, Pattern, SolveResult, WIN_PATTERN
 from wordle_solver.words import load_allowed_guesses, load_answers
 
 # Mathematically optimal opening word for classic Wordle (~3.42 avg guesses)
 DEFAULT_OPENING_WORD = "salet"
+
+_MAX_CANDIDATES = 15_000
+
+# TODO (Checkpoint 3.2): Fill in these two precomputed lookup tables!
+#   _CLOG2[0] = 0.0, and for c >= 1: _CLOG2[c] = c * math.log2(c)
+#   _DELTA[c] = _CLOG2[c + 1] - _CLOG2[c]  (used in Checkpoint 3.3 early exit)
+_CLOG2: list[float] = [0.0] + [c * math.log2(c) for c in range(1,  _MAX_CANDIDATES + 1)]
+_DELTA: list[float] = [_CLOG2[c + 1] - _CLOG2[c] for c in range(_MAX_CANDIDATES)]
 
 
 def score_guess_entropy(guess: str, candidates: list[str]) -> float:
@@ -28,22 +36,22 @@ def score_guess_entropy(guess: str, candidates: list[str]) -> float:
     - If 4 candidates split into 4 distinct patterns, each p = 0.25 -> entropy = 2.0 bits (ideal!).
 
     TODO (Checkpoint 2): Implement Shannon entropy scoring!
+    TODO (Checkpoint 3.2): Speed this up using `compute_feedback_code`, a fixed
+        `counts = [0] * 243` list, and your precomputed `_CLOG2` table!
     """
     if len(candidates) == 0:
         return 0.0
-    buckets : dict =  {}
+
+    # TODO (Checkpoint 3.2): Replace the dict-based loop below with:
+    #   1. counts = [0] * 243
+    #   2. Increment counts[compute_feedback_code(guess, w)] for each w in candidates
+    #   3. Return math.log2(n) - sum(_CLOG2[c] for c in counts if c > 1) / n
+    counts = [0] * 243
+    n = len(candidates)
     for w in candidates:
-        pattern : Pattern = compute_feedback(guess=guess, target=w)
-        if pattern not in buckets:
-            buckets[pattern] = 0
-        buckets[pattern] += 1
-    total = len(candidates)
-    entropy = 0.0
-    for count in buckets.values():
-        p = count / total
-        entropy += -p * math.log2(p)
-    return entropy
-    
+        counts[compute_feedback_code(guess, w)] += 1
+    return math.log2(n) - sum(_CLOG2[c] for c in counts if c > 1) / n
+
 
 def choose_next_guess(
     candidates: list[str],
@@ -67,6 +75,13 @@ def choose_next_guess(
        prefer a word that is in `candidates` so you can win immediately!
 
     TODO (Checkpoint 2): Implement optimal guess selection!
+    TODO (Checkpoint 3.3): Replace the full-scan `max(...)` with branch-and-bound
+        early exit!
+        1. Maximize H == minimize S = sum(c * log2(c)).
+        2. Evaluate `candidates` before non-candidates so `best_sum` starts small.
+        3. Track `running_sum` incrementally with `_DELTA[c]` on every collision.
+        4. Break early as soon as `running_sum > best_sum + n * 1e-8` (the small
+           tolerance preserves exact `round(entropy, 9)` tie-breaking!).
     """
     if len(candidates) == 0:
         raise ValueError("No candidate words remaining")
@@ -78,13 +93,45 @@ def choose_next_guess(
         return opening_word
 
     candidates_set = set(candidates)
-    return max(
-        pool,
-        key=lambda word: (
-            round(score_guess_entropy(word, candidates=candidates), 9),
-            1 if word in candidates_set else 0,
-        ),
+    # Evaluate candidates first so `best_sum` starts low and prunes bad guesses early.
+    ordered_pool = (
+        list(candidates)
+        if hard_mode
+        else [*candidates, *(w for w in pool if w not in candidates_set)]
     )
+
+    n = len(candidates)
+    log2_n = math.log2(n)
+    eps = n * 1e-8
+    delta = _DELTA
+    feedback_code = compute_feedback_code
+
+    best_word = candidates[0]
+    best_sum = float("inf")
+    best_key = (-1.0, -1)
+
+    for word in ordered_pool:
+        counts = [0] * 243
+        running_sum = 0.0
+        prune_limit = best_sum + eps
+
+        for w in candidates:
+            code = feedback_code(word, w)
+            c = counts[code]
+            if c:
+                running_sum += delta[c]
+                if running_sum > prune_limit:
+                    break
+            counts[code] = c + 1
+        else:
+            key = (round(log2_n - running_sum / n, 9), 1 if word in candidates_set else 0)
+            if key > best_key:
+                best_key = key
+                best_word = word
+                if running_sum < best_sum:
+                    best_sum = running_sum
+
+    return best_word
 
 
 class WordleSolver:
@@ -107,6 +154,8 @@ class WordleSolver:
         self.history: list[GuessFeedback] = []
         self.excluded_guesses: set[str] = set()
         self.using_fallback: bool = False
+        # TODO (Checkpoint 3.4): Memoization cache across games in `benchmark`
+        self._guess_cache: dict[tuple[tuple[str, ...], bool, frozenset[str]], str] = {}
         self.reset()
 
     def reset(self) -> None:
@@ -149,12 +198,23 @@ class WordleSolver:
             w for w in self.candidates if w not in self.excluded_guesses
         ]
         opening = self.opening_word if self.opening_word not in self.excluded_guesses else ""
-        return choose_next_guess(
+        cache_key = (
+            tuple(available_candidates),
+            self.hard_mode,
+            frozenset(self.excluded_guesses),
+        )
+        cached = self._guess_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        guess = choose_next_guess(
             candidates=available_candidates,
             allowed_guesses=available_allowed,
             hard_mode=self.hard_mode,
             opening_word=opening,
         )
+        self._guess_cache[cache_key] = guess
+        return guess
 
     def simulate_game(self, target: str, max_attempts: int = 6) -> SolveResult:
         """Play a full simulated game against `target` and return the SolveResult."""
