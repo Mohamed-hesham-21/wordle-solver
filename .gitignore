@@ -1,0 +1,20 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Local runtime state (contains NYT session cookies, logs, screenshots)
+browser_profile/
+logs/
+screenshots/
+data/history.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
